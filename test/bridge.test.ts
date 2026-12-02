@@ -456,17 +456,17 @@ test("Slack messages reach the agent in the order they were sent", async () => {
   assert.deepEqual(sends, ["localImage", "text"]);
 });
 
-test("App Home rows open the Slack thread view", async () => {
+test("App Home titles link to the Slack thread view", async () => {
   const { bridge, slack, settle } = setup();
   await bridge.enable(THREAD);
   bridge.handleEnvelope({ type: "events_api", envelope_id: "e", payload: { event_id: "home1", event: { type: "app_home_opened", tab: "home", user: USER } } });
   await new Promise((resolve) => setTimeout(resolve, 20));
   await settle();
-  const view = slack.of("views.publish").at(-1)?.body.view as { blocks: { accessory?: { url?: string; text: { text: string } } }[] };
-  const row = view.blocks.find((block) => block.accessory?.url);
+  const view = slack.of("views.publish").at(-1)?.body.view as { blocks: { text?: { text: string }; accessory?: unknown }[] };
+  const row = view.blocks.find((block) => /Fix the parser/.test(block.text?.text ?? ""));
   const cardTs = slack.posts()[0]?.ts;
-  assert.equal(row?.accessory?.text.text, "Open");
-  assert.equal(row?.accessory?.url, `https://slack.test/${cardTs}?thread_ts=${cardTs}&cid=${DM}`);
+  assert.equal(row?.accessory, undefined, "mirrored rows need no Open button");
+  assert.match(row?.text?.text ?? "", new RegExp(`^\\*<https://slack\\.test/${cardTs}\\?thread_ts=${cardTs}&cid=${DM}\\|Fix the parser>\\*`));
 });
 
 test("a DM thread can be put in a sidebar section before it starts", async () => {
@@ -611,12 +611,10 @@ test("App Home mirrors the BB sidebar sections, shows unmirrored rows, and Mirro
   const serialized = json(view.blocks);
   assert.doesNotMatch(serialized, /Worker child|Hidden worker|Old thread/, "child, hidden and archived threads are excluded");
 
-  const sectionHeaders = view.blocks
-    .filter((block) => block.type === "section" && !block.accessory && /^\*[^*]+\* \(\d+\)/.test(block.text?.text ?? ""))
-    .map((block) => block.text.text as string);
+  const sectionHeaders = view.blocks.filter((block) => block.type === "header").map((block) => block.text.text as string);
   assert.deepEqual(
-    sectionHeaders.map((line) => line.replace(/ · .*$/, "")),
-    ["*Pinned* (1)", "*misc* (1)", "*Threads* (1)", "*reviews* (1)"],
+    sectionHeaders,
+    ["Slackoff", "Pinned", "misc", "Threads", "reviews"],
     "sections follow BB sidebar manualSectionOrder with Pinned first",
   );
 
@@ -624,19 +622,19 @@ test("App Home mirrors the BB sidebar sections, shows unmirrored rows, and Mirro
   assert.equal(mirrorRow?.accessory?.text.text, "Mirror");
   assert.match(mirrorRow?.text.text, /\*🔵 Working\*/);
 
-  const openRow = view.blocks.find((block) => block.accessory?.url);
-  assert.equal(openRow?.accessory?.text.text, "Open");
-  assert.match(openRow?.text.text, /Fix the parser/);
+  const openRow = view.blocks.find((block) => /Fix the parser/.test(block.text?.text ?? ""));
+  assert.equal(openRow?.accessory, undefined);
+  assert.match(openRow?.text.text, /\*<https:\/\/slack\.test\/[^|]+\|Fix the parser>\*/);
 
-  // Tapping Mirror starts mirroring and updates App Home so the row gets an Open button.
+  // Tapping Mirror starts mirroring and updates App Home so the row's title becomes a link.
   bridge.handleEnvelope(action(mirrorRow!.accessory.action_id, "thr_unmirrored"));
   await new Promise((resolve) => setTimeout(resolve, 20));
   await settle();
   assert.equal(bridge.isMirrored("thr_unmirrored"), true);
   const updatedView = slack.of("views.publish").at(-1)?.body.view as { blocks: Record<string, any>[] };
   const nowMirrored = updatedView.blocks.find((block) => /New feature/.test(block.text?.text ?? ""));
-  assert.equal(nowMirrored?.accessory?.text.text, "Open");
-  assert.ok(nowMirrored?.accessory?.url?.includes("thread_ts="));
+  assert.equal(nowMirrored?.accessory, undefined);
+  assert.match(nowMirrored?.text.text, /\*<https:\/\/slack\.test\/[^|]+thread_ts=[^|]+\|New feature/);
 });
 
 test("App Home falls back to core uiPreferences when thread-list RPC is unavailable", async () => {
@@ -653,10 +651,8 @@ test("App Home falls back to core uiPreferences when thread-list RPC is unavaila
   await new Promise((resolve) => setTimeout(resolve, 20));
   await settle();
   const view = slack.of("views.publish").at(-1)?.body.view as { blocks: Record<string, any>[] };
-  const headers = view.blocks
-    .filter((block) => block.type === "section" && !block.accessory && /^\*[^*]+\* \(\d+\)/.test(block.text?.text ?? ""))
-    .map((block) => block.text.text as string);
-  assert.deepEqual(headers, ["*misc* (1)", "*reviews* (1)"]);
+  const headers = view.blocks.filter((block) => block.type === "header").map((block) => block.text.text as string);
+  assert.deepEqual(headers, ["Slackoff", "misc", "reviews"]);
 });
 
 test("App Home refreshes when an unmirrored visible top-level thread changes status", async () => {

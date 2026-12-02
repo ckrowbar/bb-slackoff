@@ -21,7 +21,6 @@ export const ACTION = {
   answer: "slackoff_answer",
   answerModal: "slackoff_answer_modal",
   open: "slackoff_open",
-  link: "slackoff_link",
   newThread: "slackoff_new_thread",
   /** One-tap project choice for a thread started by a DM: `slackoff_pick_project:<index>`. */
   pickProject: "slackoff_pick_project",

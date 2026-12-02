@@ -16,6 +16,10 @@ export const MIRROR_FIELDS = { block: "thread", input: "thread_input" } as const
 
 export const HOME_MAX_BLOCKS = 100;
 export const HOME_MAX_ROWS_PER_SECTION = 10;
+/** Blocks each expanded section spends before its rows: a header and a count line. */
+const SECTION_HEADING_BLOCKS = 2;
+const GRAPHEMES = new Intl.Segmenter("en", { granularity: "grapheme" });
+const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20E3/u;
 
 export interface HomeThread {
   threadId: string;
@@ -74,28 +78,27 @@ export function buildHomeView(input: { sections: readonly HomeSection[]; notice?
     const reserve = remainingSections > 1 ? 1 : 0;
     const space = HOME_MAX_BLOCKS - blocks.length - reserve;
     const groupLive = group.threads.filter((thread) => isLive(thread.status)).length;
-    const headingName = escapeMrkdwn(truncate(group.name, 120));
 
     if (group.collapsed) {
+      const headingName = escapeMrkdwn(truncate(group.name, 120));
       if (space < 1) {
         blocks.push(context(`_+${remainingSections} more section${remainingSections === 1 ? "" : "s"} in BB_`));
         break;
       }
-      const liveTag = groupLive > 0 ? ` · 🔵 ${groupLive} running` : "";
-      blocks.push(context(`▸ *${headingName}* (${group.threads.length}${liveTag}) · collapsed in BB`));
+      blocks.push(context(`▸ *${headingName}* · ${countLine(group.threads.length, groupLive)} · collapsed in BB`));
       continue;
     }
 
-    if (space < 2) {
+    if (space < 3) {
       blocks.push(context(`_+${remainingSections} more section${remainingSections === 1 ? "" : "s"} in BB_`));
       break;
     }
 
-    const liveTag = groupLive > 0 ? ` · 🔵 ${groupLive} running` : "";
-    blocks.push(section(`*${headingName}* (${group.threads.length})${liveTag}`));
+    // A header and a count line per section, so names stand apart from rows and counts read as words.
+    blocks.push({ type: "header", text: plain(group.name, 150) }, context(countLine(group.threads.length, groupLive)));
 
-    const allFit = group.threads.length <= rowCap && 1 + group.threads.length <= space;
-    const shown = allFit ? group.threads.length : Math.max(0, Math.min(rowCap, space - 2, group.threads.length - 1));
+    const allFit = group.threads.length <= rowCap && SECTION_HEADING_BLOCKS + group.threads.length <= space;
+    const shown = allFit ? group.threads.length : Math.max(0, Math.min(rowCap, space - SECTION_HEADING_BLOCKS - 1, group.threads.length - 1));
     for (let offset = 0; offset < shown; offset += 1) {
       blocks.push(homeThreadRow(group.threads[offset]!, rowIndex));
       rowIndex += 1;
@@ -114,30 +117,57 @@ function totalSectionBlocks(sections: readonly HomeSection[], rowCap: number): n
       total += 1;
     } else {
       const shown = Math.min(group.threads.length, rowCap);
-      total += 1 + shown + (group.threads.length > shown ? 1 : 0);
+      total += SECTION_HEADING_BLOCKS + shown + (group.threads.length > shown ? 1 : 0);
     }
   }
   return total;
 }
 
+function countLine(total: number, live: number): string {
+  const parts = [`${total} thread${total === 1 ? "" : "s"}`];
+  if (live > 0) parts.push(`🔵 ${live} running`);
+  return parts.join(" · ");
+}
+
 function homeThreadRow(thread: HomeThread, index: number): KnownBlock {
   const safeTitle = escapeMrkdwn(truncate(thread.title, 150));
-  const linkTitle = safeTitle.replaceAll("|", "¦");
-  const title = thread.mirrored && thread.permalink ? `*<${thread.permalink}|${linkTitle}>*` : `*${safeTitle}*`;
+  const title = thread.mirrored && thread.permalink ? linkedTitle(safeTitle, thread.permalink) : `*${safeTitle}*`;
   const status = escapeMrkdwn(truncate(statusText(thread.status, thread.activity), 200));
   const statusLine = isLive(thread.status) ? `*${status}*` : status;
   const detail = thread.projectName ? `${statusLine} · ${escapeMrkdwn(thread.projectName)}` : statusLine;
-  // A button is an easier target than a link on a phone.
-  const accessory = thread.mirrored
-    ? thread.permalink
-      ? { type: "button" as const, action_id: `${ACTION.link}:${index}`, text: plain("Open"), url: thread.permalink }
-      : undefined
-    : button(`${ACTION.mirror}:${index}`, "Mirror", thread.threadId);
+  // Mirrored rows open from the title link; the others offer to mirror.
   return {
     type: "section",
     text: { type: "mrkdwn", text: truncate(`${title}\n${detail}`, 3_000) },
-    ...(accessory ? { accessory } : {}),
+    ...(thread.mirrored ? {} : { accessory: button(`${ACTION.mirror}:${index}`, "Mirror", thread.threadId) }),
   };
+}
+
+/**
+ * A bold link to the thread. Slack's phone app draws no emoji inside link
+ * text, so emoji stay outside the link and the words around them are linked.
+ */
+export function linkedTitle(title: string, url: string): string {
+  const link = (text: string) => `*<${url}|${text.replaceAll("|", "¦")}>*`;
+  let out = "";
+  let words = "";
+  let linked = false;
+  const flush = () => {
+    const [, lead = "", core = "", trail = ""] = /^(\s*)(.*?)(\s*)$/su.exec(words) ?? [];
+    out += lead + (core ? link(core) : "") + trail;
+    if (core) linked = true;
+    words = "";
+  };
+  for (const { segment } of GRAPHEMES.segment(title)) {
+    if (EMOJI.test(segment)) {
+      flush();
+      out += segment;
+    } else {
+      words += segment;
+    }
+  }
+  flush();
+  return linked ? out : link(title);
 }
 
 /** Shown at once while the real form loads, so Slack's 3-second window to open a form is never missed. */

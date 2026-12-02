@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { ACTION } from "../src/blocks/common.ts";
-import { HOME_MAX_BLOCKS, buildHomeView, buildNewThreadModal, type HomeSection } from "../src/blocks/home.ts";
+import { HOME_MAX_BLOCKS, buildHomeView, buildNewThreadModal, linkedTitle, type HomeSection } from "../src/blocks/home.ts";
 import { buildQuestionCard } from "../src/blocks/interaction-cards.ts";
 import { buildThreadCard, type ThreadCardState } from "../src/blocks/thread-card.ts";
 import { createAppUrl, SLACK_MANIFEST } from "../src/manifest.ts";
@@ -130,7 +130,7 @@ test("question and home views stay within limits", () => {
   assert.ok(modal.title.text.length <= 24);
 });
 
-test("App Home shows sections, caps rows with +N more, respects collapsed groups and offers Open or Mirror", () => {
+test("App Home shows sections, caps rows with +N more, respects collapsed groups, links mirrored titles and offers Mirror", () => {
   const home = buildHomeView({
     maxRowsPerSection: 2,
     sections: [
@@ -164,24 +164,39 @@ test("App Home shows sections, caps rows with +N more, respects collapsed groups
   assert.match(text, /New thread/);
   assert.match(text, /Mirror a thread/);
   assert.match(text, /🔵 3 running/);
-  assert.match(text, /\*Pinned\* \(1\) · 🔵 1 running/);
-  assert.match(text, /\*chat-store\* \(3\) · 🔵 1 running/);
+  const blocks = home.blocks as Record<string, any>[];
+  const headerIndex = (name: string) => blocks.findIndex((block) => block.type === "header" && block.text.text === name);
+  assert.equal(blocks[headerIndex("Pinned") + 1]?.elements[0].text, "1 thread · 🔵 1 running");
+  assert.equal(blocks[headerIndex("chat-store") + 1]?.elements[0].text, "3 threads · 🔵 1 running");
   assert.match(text, /_\+1 more_/);
-  assert.match(text, /▸ \*Personal\* \(1 · 🔵 1 running\) · collapsed in BB/);
+  assert.match(text, /▸ \*Personal\* · 1 thread · 🔵 1 running · collapsed in BB/);
   assert.doesNotMatch(text, /Hidden row/);
   assert.doesNotMatch(text, /Gamma/);
 
-  const rows = (home.blocks as Record<string, any>[]).filter((block) => block.type === "section" && block.accessory);
+  const rows = blocks.filter((block) => block.type === "section" && block.text.text.includes("\n"));
   assert.equal(rows.length, 3);
-  assert.equal(rows[0]?.accessory.text.text, "Open");
-  assert.equal(rows[0]?.accessory.url, "https://slack.test/pin");
+  // Slack's phone app draws no emoji inside link text, so the emoji sits outside the link.
+  assert.match(rows[0]?.text.text, /^🧶 \*<https:\/\/slack\.test\/pin\|slack-storage-cross-dc>\*\n/);
+  assert.equal(rows[0]?.accessory, undefined);
   assert.match(rows[0]?.text.text, /\*🔵 Working · Running tests\*/);
   assert.equal(rows[1]?.accessory.text.text, "Mirror");
   assert.equal(rows[1]?.accessory.value, "thr_a");
   assert.ok(rows[1]?.accessory.action_id.startsWith(`${ACTION.mirror}:`));
   assert.match(rows[1]?.text.text, /\*🔵 Working\*/);
-  assert.equal(rows[2]?.accessory.text.text, "Open");
-  assert.equal(rows[2]?.accessory.url, "https://slack.test/b");
+  assert.match(rows[2]?.text.text, /^\*<https:\/\/slack\.test\/b\|Beta>\*/);
+  assert.equal(rows[2]?.accessory, undefined);
+});
+
+test("linkedTitle keeps emoji outside Slack links", () => {
+  const cases: [string, string][] = [
+    ["aletheia", "*<U|aletheia>*"],
+    ["🧶 aletheia", "🧶 *<U|aletheia>*"],
+    ["Fix 🐛 in parser", "*<U|Fix>* 🐛 *<U|in parser>*"],
+    ["🇨🇦 trip ✅", "🇨🇦 *<U|trip>* ✅"],
+    ["a | b 1️⃣", "*<U|a ¦ b>* 1️⃣"],
+    ["👩‍💻", "*<U|👩‍💻>*"],
+  ];
+  for (const [title, expected] of cases) assert.equal(linkedTitle(title, "U"), expected, title);
 });
 
 test("status card preserves emoji titles and grapheme-safe truncation", () => {
