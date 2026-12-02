@@ -85,6 +85,16 @@ BB server
 
 Restarts and dropped connections catch up from BB's event log without duplicate posts. Slackoff saves the last mirrored event per thread after every post. If a turn is in progress, it replays that turn's events without posting to rebuild the status card and any held final reply.
 
+## Deploy
+
+The BB server loads Slackoff from a checkout of this repository on the server's machine (`~/code/bb-slackoff` on ck0). After pushing to `main`, roll it out with:
+
+```sh
+bb terminal create --machine ck0 --cwd /home/bits/code/bb-slackoff --command "bash scripts/deploy.sh"
+```
+
+[`scripts/deploy.sh`](scripts/deploy.sh) fast-forwards to `origin/main`, runs `npm ci` when the lockfile changed, rebuilds, reloads the plugin and prints the Slack connection status. To move the install to another directory, run `bb plugin install <path> --yes` there. Never use `bb plugin remove`, which deletes the tokens and mirror state.
+
 ## Development
 
 ```sh
