@@ -197,7 +197,13 @@ export default async function plugin(bb: BbPluginApi) {
       configured: missing.length === 0,
       missing,
       connection,
-      preferences: { enabled: values.enabled, replies: prefs.replies, showActivity: prefs.showActivity, mirrorNewThreads: prefs.mirrorNewThreads },
+      preferences: {
+        enabled: values.enabled,
+        replies: prefs.replies,
+        showActivity: prefs.showActivity,
+        mirrorNewThreads: prefs.mirrorNewThreads,
+        topLevelOnly: prefs.topLevelOnly,
+      },
       threads: await summaries(),
       createAppUrl: createAppUrl(),
     };
@@ -218,6 +224,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (change.replies !== undefined) patch.replies = change.replies;
       if (change.showActivity !== undefined) patch.showActivity = change.showActivity;
       if (change.mirrorNewThreads !== undefined) patch.mirrorNewThreads = change.mirrorNewThreads;
+      if (change.topLevelOnly !== undefined) patch.topLevelOnly = change.topLevelOnly;
       values = await settings.experimental_set(patch);
       return overview();
     },

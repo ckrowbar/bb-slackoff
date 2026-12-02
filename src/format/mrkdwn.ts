@@ -11,6 +11,7 @@ import type {
 import { asciiTable, splitText } from "./markdown.ts";
 
 const SECTION_TEXT_MAX = 3_000;
+const GRAPHEMES = new Intl.Segmenter("en", { granularity: "grapheme" });
 
 /** Escape the three characters Slack treats as control sequences in mrkdwn. */
 export function escapeMrkdwn(text: string): string {
@@ -22,10 +23,18 @@ export function unescapeMrkdwn(text: string): string {
   return text.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 
-/** Truncate to `maximum` UTF-16 units with an ellipsis. */
+/** Truncate to at most `maximum` UTF-16 units with an ellipsis, without splitting a grapheme. */
 export function truncate(text: string, maximum: number): string {
+  if (maximum <= 0) return "";
   if (text.length <= maximum) return text;
-  return `${text.slice(0, maximum - 1)}…`;
+  if (maximum === 1) return "…";
+  const budget = maximum - 1;
+  let end = 0;
+  for (const { segment, index } of GRAPHEMES.segment(text)) {
+    if (index + segment.length > budget) break;
+    end = index + segment.length;
+  }
+  return `${text.slice(0, end)}…`;
 }
 
 // ---------------------------------------------------------------------------
@@ -102,7 +111,7 @@ function inlineMrkdwn(element: RichTextInline): string {
       return wrapStyle(`<${element.url.replaceAll(">", "%3E").replaceAll("|", "%7C")}${label}>`, element.style);
     }
     case "emoji":
-      return `:${element.name}:`;
+      return element.skin_tone ? `:${element.name}::skin-tone-${element.skin_tone}:` : `:${element.name}:`;
     case "user":
       return `<@${element.user_id}>`;
     case "channel":
@@ -130,7 +139,7 @@ function inlineText(element: RichTextInline): string {
     case "link":
       return element.text ?? element.url;
     case "emoji":
-      return `:${element.name}:`;
+      return element.skin_tone ? `:${element.name}::skin-tone-${element.skin_tone}:` : `:${element.name}:`;
     case "user":
       return `<@${element.user_id}>`;
     case "channel":
@@ -158,6 +167,7 @@ interface RawRichText {
   url?: unknown;
   name?: unknown;
   unicode?: unknown;
+  skin_tone?: unknown;
   user_id?: unknown;
   channel_id?: unknown;
   range?: unknown;
@@ -225,14 +235,7 @@ function inlineToMarkdown(raw: unknown): string {
       return styleMarkdown(label && label !== url ? `[${label}](${url})` : url, style);
     }
     case "emoji":
-      if (typeof raw.unicode === "string" && /^[0-9a-f-]+$/iu.test(raw.unicode)) {
-        try {
-          return String.fromCodePoint(...raw.unicode.split("-").map((hex) => Number.parseInt(hex, 16)));
-        } catch {
-          // Fall through to the shortcode.
-        }
-      }
-      return typeof raw.name === "string" ? `:${raw.name}:` : "";
+      return emojiToText(raw);
     case "user":
       return typeof raw.user_id === "string" ? `<@${raw.user_id}>` : "";
     case "channel":
@@ -258,8 +261,25 @@ function styleMarkdown(text: string, style: TextStyle): string {
   return before + out + after;
 }
 
+function emojiToText(raw: RawRichText): string {
+  const skinTone = typeof raw.skin_tone === "number" && Number.isInteger(raw.skin_tone) && raw.skin_tone >= 2 && raw.skin_tone <= 6 ? raw.skin_tone : undefined;
+  if (typeof raw.unicode === "string" && /^[0-9a-f-]+$/iu.test(raw.unicode)) {
+    try {
+      const points = raw.unicode.split("-").map((hex) => Number.parseInt(hex, 16));
+      const hasSkinTone = points.some((cp) => cp >= 0x1f3fb && cp <= 0x1f3ff);
+      if (skinTone && !hasSkinTone) points.push(0x1f3f9 + skinTone);
+      return String.fromCodePoint(...points);
+    } catch {
+      // Fall through to the shortcode.
+    }
+  }
+  if (typeof raw.name !== "string") return "";
+  return skinTone ? `:${raw.name}::skin-tone-${skinTone}:` : `:${raw.name}:`;
+}
+
 function plainOf(raw: unknown): string {
   if (!isObject(raw)) return "";
+  if (raw.type === "emoji") return emojiToText(raw);
   if (typeof raw.text === "string") return raw.text;
   if (typeof raw.url === "string") return raw.url;
   return "";

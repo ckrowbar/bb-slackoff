@@ -11,7 +11,7 @@ export interface TextStyle {
 export type RichTextInline =
   | { type: "text"; text: string; style?: TextStyle }
   | { type: "link"; url: string; text?: string; style?: TextStyle }
-  | { type: "emoji"; name: string }
+  | { type: "emoji"; name: string; skin_tone?: 2 | 3 | 4 | 5 | 6 }
   | { type: "user"; user_id: string }
   | { type: "channel"; channel_id: string };
 

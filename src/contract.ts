@@ -40,6 +40,7 @@ const PreferencesSchema = z.object({
   replies: z.enum(REPLY_MODES),
   showActivity: z.boolean(),
   mirrorNewThreads: z.boolean(),
+  topLevelOnly: z.boolean(),
 });
 export type UiPreferences = z.infer<typeof PreferencesSchema>;
 

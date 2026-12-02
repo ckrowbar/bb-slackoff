@@ -109,3 +109,70 @@ test("subagent turn rows do not reset the parent turn", () => {
   assert.deepEqual(tracker.onRow(row("turn/completed", { status: "completed", parentToolCallId: "tool" })), []);
   assert.equal(tracker.turn?.steps.length, 1);
 });
+
+test("topLevelOnly (default on) skips cross-thread, plugin and system prompts while keeping user prompts", () => {
+  const tracker = new TurnTracker("final");
+  assert.deepEqual(
+    tracker.onRow(row("client/turn/requested", { initiator: "agent", senderThreadId: "thr_worker", input: [{ type: "text", text: "Worker finished" }] })),
+    [],
+  );
+  assert.deepEqual(
+    tracker.onRow(row("client/turn/requested", { initiator: "user", senderThreadId: "thr_worker", input: [{ type: "text", text: "Forwarded" }] })),
+    [],
+  );
+  assert.deepEqual(
+    tracker.onRow(row("client/turn/requested", { initiator: "user", systemMessageKind: "child-completed", input: [{ type: "text", text: "Child done" }] })),
+    [],
+  );
+  assert.deepEqual(
+    tracker.onRow(
+      row("client/turn/requested", {
+        initiator: "user",
+        senderThreadId: null,
+        systemMessageKind: "unlabeled",
+        input: [{ type: "text", text: "[ariadne plugin] Orchestrator update:\n- Task done", visibility: "agent-only" }],
+      }),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    tracker.onRow(
+      row("client/turn/requested", {
+        initiator: "user",
+        senderThreadId: null,
+        systemMessageKind: "unlabeled",
+        input: [{ type: "text", text: "[ariadne plugin] Notice without visibility flag" }],
+      }),
+    ),
+    [],
+  );
+  assert.deepEqual(
+    tracker.onRow(
+      row("client/turn/requested", {
+        initiator: "user",
+        input: [
+          { type: "text", text: "[ariadne plugin] hidden context", visibility: "agent-only" },
+          { type: "text", text: "Human prompt" },
+        ],
+      }),
+    ),
+    [{ kind: "message", seq, initiator: "user", text: "Human prompt", attachments: 0 }],
+  );
+});
+
+test("turning topLevelOnly off mirrors agent and plugin prompts", () => {
+  const tracker = new TurnTracker("final", false);
+  assert.deepEqual(
+    tracker.onRow(row("client/turn/requested", { initiator: "agent", senderThreadId: "thr_worker", input: [{ type: "text", text: "Worker update" }] })),
+    [{ kind: "message", seq, initiator: "agent", text: "Worker update", attachments: 0 }],
+  );
+  assert.deepEqual(
+    tracker.onRow(
+      row("client/turn/requested", {
+        initiator: "user",
+        input: [{ type: "text", text: "[ariadne plugin] Orchestrator update", visibility: "agent-only" }],
+      }),
+    ),
+    [{ kind: "message", seq, initiator: "user", text: "[ariadne plugin] Orchestrator update", attachments: 0 }],
+  );
+});

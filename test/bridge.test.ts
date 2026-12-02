@@ -508,3 +508,174 @@ test("the status card moves a thread between sidebar sections", async () => {
   await settle();
   assert.deepEqual(harness.callsTo("threads.update")[1]?.[0], { threadId: THREAD, sectionId: null });
 });
+
+test("topLevelOnly skips worker and plugin prompts but still mirrors agent replies", async () => {
+  const { bridge, slack, push, notify, settle, preferences } = setup();
+  await bridge.enable(THREAD);
+
+  push("client/turn/requested", {
+    initiator: "agent",
+    senderThreadId: "thr_worker",
+    systemMessageKind: "unlabeled",
+    input: [{ type: "text", text: "[bb message from thread:thr_worker]\n\n[ariadne plugin] Worker opened PR", visibility: "agent-only" }],
+  });
+  push("client/turn/requested", {
+    initiator: "user",
+    senderThreadId: null,
+    systemMessageKind: "unlabeled",
+    input: [{ type: "text", text: "[ariadne plugin] Orchestrator update:\n- Task done", visibility: "agent-only" }],
+  });
+  push("turn/started", {});
+  push("item/completed", { item: { type: "agentMessage", id: "m1", text: "Worker PR is ready for review." } });
+  push("turn/completed", { status: "completed" });
+  notify();
+  await settle();
+
+  assert.deepEqual(
+    slack.replies().map((reply) => reply.body.text),
+    ["✅ Fix the parser: Worker PR is ready for review."],
+  );
+
+  // Turning topLevelOnly off resumes mirroring cross-thread prompts.
+  preferences.topLevelOnly = false;
+  push("client/turn/requested", {
+    initiator: "agent",
+    senderThreadId: "thr_worker",
+    input: [{ type: "text", text: "Follow-up from worker" }],
+  }, "t2");
+  notify();
+  await settle();
+
+  assert.equal(slack.replies().length, 2);
+  assert.match(json(slack.replies()[1]?.body.blocks), /🤖 From another thread/);
+});
+
+test("App Home mirrors the BB sidebar sections, shows unmirrored rows, and Mirror starts mirroring", async () => {
+  const { bridge, slack, harness, settle } = setup();
+  const pinned = makeThreadResponse({ id: "thr_pin", projectId: PROJECT, title: "🧶 Pinned work", status: "active", pinnedAt: 500, sectionId: "sec_misc", updatedAt: 500, createdAt: 500 });
+  const mirrored = makeThreadResponse({ id: THREAD, projectId: PROJECT, title: "Fix the parser", status: "idle", sectionId: "sec_reviews", updatedAt: 400, createdAt: 400 });
+  const unmirrored = makeThreadResponse({ id: "thr_unmirrored", projectId: PROJECT, title: "🧶 New feature", status: "active", sectionId: "sec_misc", updatedAt: 300, createdAt: 300 });
+  const loose = makeThreadResponse({ id: "thr_loose", projectId: PROJECT, title: "Loose thread", status: "idle", sectionId: null, updatedAt: 200, createdAt: 200 });
+  const child = makeThreadResponse({ id: "thr_child", projectId: PROJECT, title: "Worker child", parentThreadId: THREAD, status: "active", sectionId: "sec_reviews" });
+  const hidden = makeThreadResponse({ id: "thr_hidden", projectId: PROJECT, title: "Hidden worker", visibility: "hidden", sectionId: "sec_reviews" });
+  const archived = makeThreadResponse({ id: "thr_archived", projectId: PROJECT, title: "Old thread", archivedAt: 100, sectionId: "sec_reviews" });
+  const allById = new Map([pinned, mirrored, unmirrored, loose, child, hidden, archived].map((t) => [t.id, t]));
+
+  harness.stub("threads.get", async ({ threadId }: { threadId: string }) => allById.get(threadId) ?? mirrored);
+  harness.stub("projects.sidebarBootstrap", async () => ({
+    personalProject: { id: "proj_personal", name: "Personal", kind: "personal", createdAt: 0, updatedAt: 0, gitRemoteUrl: null, defaultExecutionOptions: null, sources: [], threads: [] },
+    projects: [
+      {
+        id: PROJECT,
+        name: "parser",
+        kind: "standard",
+        createdAt: 0,
+        updatedAt: 0,
+        gitRemoteUrl: null,
+        defaultExecutionOptions: null,
+        sources: [],
+        threads: [pinned, mirrored, unmirrored, loose, child, hidden, archived],
+      },
+    ],
+    sections: [
+      { id: "sec_reviews", name: "reviews", createdAt: 1, updatedAt: 1 },
+      { id: "sec_misc", name: "misc", createdAt: 2, updatedAt: 2 },
+    ],
+  }));
+  harness.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+    assert.equal(pluginId, "thread-list");
+    assert.equal(method, "listPreferences");
+    return {
+      preferences: {
+        organizationMode: "chronological",
+        chronologicalSort: "updated",
+        sortDirection: "default",
+        sectionOrder: ["pinned", "projects", "threads"],
+        manualSectionOrder: ["pinned", "section:sec_misc", "threads", "section:sec_reviews"],
+        machineSectionOrder: ["pinned", "machines", "threads"],
+        hiddenGroups: [],
+        collapsedSections: [],
+        collapsedProjects: [],
+        collapsedThreadSections: [],
+        collapsedMachines: [],
+      },
+    };
+  });
+
+  await bridge.enable(THREAD);
+  bridge.handleEnvelope({ type: "events_api", envelope_id: "e", payload: { event_id: "home_sidebar", event: { type: "app_home_opened", tab: "home", user: USER } } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
+
+  const view = slack.of("views.publish").at(-1)?.body.view as { blocks: Record<string, any>[] };
+  const serialized = json(view.blocks);
+  assert.doesNotMatch(serialized, /Worker child|Hidden worker|Old thread/, "child, hidden and archived threads are excluded");
+
+  const sectionHeaders = view.blocks
+    .filter((block) => block.type === "section" && !block.accessory && /^\*[^*]+\* \(\d+\)/.test(block.text?.text ?? ""))
+    .map((block) => block.text.text as string);
+  assert.deepEqual(
+    sectionHeaders.map((line) => line.replace(/ · .*$/, "")),
+    ["*Pinned* (1)", "*misc* (1)", "*Threads* (1)", "*reviews* (1)"],
+    "sections follow BB sidebar manualSectionOrder with Pinned first",
+  );
+
+  const mirrorRow = view.blocks.find((block) => block.accessory?.value === "thr_unmirrored");
+  assert.equal(mirrorRow?.accessory?.text.text, "Mirror");
+  assert.match(mirrorRow?.text.text, /\*🔵 Working\*/);
+
+  const openRow = view.blocks.find((block) => block.accessory?.url);
+  assert.equal(openRow?.accessory?.text.text, "Open");
+  assert.match(openRow?.text.text, /Fix the parser/);
+
+  // Tapping Mirror starts mirroring and updates App Home so the row gets an Open button.
+  bridge.handleEnvelope(action(mirrorRow!.accessory.action_id, "thr_unmirrored"));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
+  assert.equal(bridge.isMirrored("thr_unmirrored"), true);
+  const updatedView = slack.of("views.publish").at(-1)?.body.view as { blocks: Record<string, any>[] };
+  const nowMirrored = updatedView.blocks.find((block) => /New feature/.test(block.text?.text ?? ""));
+  assert.equal(nowMirrored?.accessory?.text.text, "Open");
+  assert.ok(nowMirrored?.accessory?.url?.includes("thread_ts="));
+});
+
+test("App Home falls back to core uiPreferences when thread-list RPC is unavailable", async () => {
+  const { bridge, slack, harness, settle } = setup();
+  const t1 = makeThreadResponse({ id: "thr_1", projectId: PROJECT, title: "First", sectionId: "sec_reviews" });
+  const t2 = makeThreadResponse({ id: "thr_2", projectId: PROJECT, title: "Second", sectionId: "sec_misc" });
+  harness.stub("threads.list", async () => [t1, t2]);
+  harness.stub("system.uiPreferences.list", async () => ({
+    preferences: {
+      "sidebar.manualSectionOrder": { revision: 1, value: ["pinned", "section:sec_misc", "section:sec_reviews", "threads"] },
+    },
+  }));
+  bridge.handleEnvelope({ type: "events_api", envelope_id: "e", payload: { event_id: "home_ui", event: { type: "app_home_opened", tab: "home", user: USER } } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
+  const view = slack.of("views.publish").at(-1)?.body.view as { blocks: Record<string, any>[] };
+  const headers = view.blocks
+    .filter((block) => block.type === "section" && !block.accessory && /^\*[^*]+\* \(\d+\)/.test(block.text?.text ?? ""))
+    .map((block) => block.text.text as string);
+  assert.deepEqual(headers, ["*misc* (1)", "*reviews* (1)"]);
+});
+
+test("App Home refreshes when an unmirrored visible top-level thread changes status", async () => {
+  const { bridge, slack, harness, settle } = setup({ homeIntervalMs: 5 });
+  let status: "idle" | "active" = "idle";
+  harness.stub("threads.list", async () => [makeThreadResponse({ id: "thr_u", projectId: PROJECT, title: "Background work", status })]);
+
+  bridge.handleEnvelope({ type: "events_api", envelope_id: "e", payload: { event_id: "home_status_1", event: { type: "app_home_opened", tab: "home", user: USER } } });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await settle();
+  const before = slack.of("views.publish").length;
+  assert.equal(before, 1);
+
+  status = "active";
+  bridge.onThreadStatus(makeThreadResponse({ id: "thr_u", projectId: PROJECT, title: "Background work", status: "active" }), "active");
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  await settle();
+
+  assert.ok(slack.of("views.publish").length > before, "onThreadStatus triggers an App Home refresh");
+  const view = slack.of("views.publish").at(-1)?.body.view as { blocks: Record<string, any>[] };
+  assert.match(json(view.blocks), /\*🔵 Working\*/);
+});

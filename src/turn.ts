@@ -69,15 +69,21 @@ export const TRACKED_EVENT_TYPES = [
 interface InputPart {
   type: string;
   text?: string;
+  visibility?: string;
 }
+
+/** Fallback for plugin/system notices sent without `visibility: "agent-only"` or `initiator: "system"`. */
+const PLUGIN_OR_SYSTEM_NOTICE = /^\[(?:bb system|bb message from thread:[^\]]+|[a-z0-9][a-z0-9_-]* plugin)\]/iu;
 
 export class TurnTracker {
   mode: ReplyMode;
+  topLevelOnly: boolean;
   turn: TurnState | undefined;
   readonly #items = new Map<string, ActivityItem>();
 
-  constructor(mode: ReplyMode) {
+  constructor(mode: ReplyMode, topLevelOnly = true) {
     this.mode = mode;
+    this.topLevelOnly = topLevelOnly;
   }
 
   onRow(row: Row): Effect[] {
@@ -154,7 +160,13 @@ export class TurnTracker {
   #request(row: Row, data: Record<string, unknown>): Effect[] {
     const initiator = data.initiator;
     if (initiator !== "user" && initiator !== "agent") return [];
-    const input = Array.isArray(data.input) ? (data.input as InputPart[]) : [];
+    const rawInput = Array.isArray(data.input) ? (data.input as InputPart[]) : [];
+    if (this.topLevelOnly) {
+      if (initiator !== "user") return [];
+      if (typeof data.senderThreadId === "string" && data.senderThreadId.length > 0) return [];
+      if (typeof data.systemMessageKind === "string" && data.systemMessageKind !== "unlabeled") return [];
+    }
+    const input = this.topLevelOnly ? rawInput.filter((part) => part.visibility !== "agent-only") : rawInput;
     const text = input
       .filter((part) => part.type === "text" && typeof part.text === "string")
       .map((part) => part.text)
@@ -162,6 +174,7 @@ export class TurnTracker {
       .trim();
     const attachments = input.filter((part) => part.type !== "text").length;
     if (!text && attachments === 0) return [];
+    if (this.topLevelOnly && attachments === 0 && PLUGIN_OR_SYSTEM_NOTICE.test(text)) return [];
     return [{ kind: "message", seq: row.seq, initiator, text, attachments }];
   }
 

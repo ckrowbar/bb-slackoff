@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { KnownBlock, RichTextBlock } from "../src/slack/types.ts";
-import { asciiTable, markdownToPlainText, markdownToSlackMessages } from "../src/format/markdown.ts";
+import { asciiTable, markdownToPlainText, markdownToSlackMessages, splitText } from "../src/format/markdown.ts";
 
 function only(markdown: string): KnownBlock[] {
   const messages = markdownToSlackMessages(markdown);
@@ -194,4 +194,53 @@ test("each table gets its own message", () => {
 test("tables inside quotes render as monospace text", () => {
   const [block] = only("> intro\n>\n> | a | b |\n> |--|--|\n> | 1 | 2 |");
   assert.match(JSON.stringify(block), /a \| b/);
+});
+
+test("Slack emoji shortcodes become rich_text emoji elements without breaking code or colons", () => {
+  assert.deepEqual(richElements(":white_check_mark: **:rocket: Shipped** :+1::tada: :wave::skin-tone-3: `:warning:`"), [
+    {
+      type: "rich_text_section",
+      elements: [
+        { type: "emoji", name: "white_check_mark" },
+        { type: "text", text: " " },
+        { type: "emoji", name: "rocket" },
+        { type: "text", text: " Shipped", style: { bold: true } },
+        { type: "text", text: " " },
+        { type: "emoji", name: "+1" },
+        { type: "emoji", name: "tada" },
+        { type: "text", text: " " },
+        { type: "emoji", name: "wave", skin_tone: 3 },
+        { type: "text", text: " " },
+        { type: "text", text: ":warning:", style: { code: true } },
+      ],
+    },
+  ]);
+
+  // Timestamps, identifiers, colons and escaped colons stay literal text.
+  const literal = "At 12:30:45 foo:bar:baz std::vector :foo:bar :UPPER: arn:aws:s3:::bucket \\:white_check_mark\\:";
+  assert.deepEqual(richElements(literal), [
+    { type: "rich_text_section", elements: [{ type: "text", text: "At 12:30:45 foo:bar:baz std::vector :foo:bar :UPPER: arn:aws:s3:::bucket :white_check_mark:" }] },
+  ]);
+
+  // Code blocks stay literal; tables promote cells with shortcodes to rich_text.
+  assert.deepEqual(richElements("```\n:white_check_mark:\n```"), [
+    { type: "rich_text_preformatted", elements: [{ type: "text", text: ":white_check_mark:" }] },
+  ]);
+  const [table] = only("| Status |\n|--|\n| :dd_parrot: |");
+  assert.equal(table?.type, "table");
+  if (table?.type === "table") {
+    assert.deepEqual(table.rows[1]?.[0], {
+      type: "rich_text",
+      elements: [{ type: "rich_text_section", elements: [{ type: "emoji", name: "dd_parrot" }] }],
+    });
+  }
+});
+
+test("splitText keeps multi-unit emoji graphemes intact", () => {
+  const input = "🧶🗄️👨‍👩‍👧‍👦🇨🇦";
+  const chunks = splitText(input, 5);
+  assert.equal(chunks.join(""), input);
+  for (const chunk of chunks) assert.equal(Buffer.from(chunk, "utf8").toString("utf8"), chunk);
+  assert.ok(chunks.includes("👨‍👩‍👧‍👦"), "ZWJ sequence stays whole even when longer than maxChars");
+  assert.ok(chunks.includes("🧶🗄️"), "surrogate pair + variation selector stays intact");
 });

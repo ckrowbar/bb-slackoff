@@ -26,6 +26,8 @@ export const ACTION = {
   /** One-tap project choice for a thread started by a DM: `slackoff_pick_project:<index>`. */
   pickProject: "slackoff_pick_project",
   mirrorThread: "slackoff_mirror_thread",
+  /** App Home row button: start mirroring an unmirrored BB thread. */
+  mirror: "slackoff_mirror",
 } as const;
 
 /** Option value for "no sidebar section". */

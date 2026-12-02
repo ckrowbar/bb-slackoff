@@ -32,6 +32,11 @@ const TABLE_MAX_ROWS = 100;
 const TABLE_MAX_COLUMNS = 20;
 const MAX_LIST_INDENT = 6;
 const SAFE_URL = /^(?:https?:|mailto:)/i;
+const GRAPHEMES = new Intl.Segmenter("en", { granularity: "grapheme" });
+const SHORTCODE_NAME = /^(?:[+-]1|100|1234|(?=[a-z0-9_+-]*[a-z])[a-z0-9][a-z0-9_+-]{0,99})$/u;
+const SKIN_TONE = /^:skin-tone-([2-6]):/u;
+const WORD_BEFORE = /[A-Za-z0-9_:/]/u;
+const WORD_AFTER = /[A-Za-z0-9_/]/u;
 
 type Unit =
   | { kind: "rich"; element: RichTextElement; size: number }
@@ -274,11 +279,15 @@ function inline(tokens: readonly Token[], style: TextStyle): RichTextInline[] {
   const out: RichTextInline[] = [];
   for (const token of tokens) {
     switch (token.type) {
-      case "text":
-      case "escape": {
+      case "text": {
         const text = token as Tokens.Text;
         if (text.tokens && text.tokens.length > 0) out.push(...inline(text.tokens, style));
-        else if (text.text) out.push(styledText(text.text, style));
+        else if (text.text) out.push(...textWithEmoji(text.text, style));
+        break;
+      }
+      case "escape": {
+        const text = token as Tokens.Text;
+        if (text.text) out.push(styledText(text.text, style));
         break;
       }
       case "strong":
@@ -342,6 +351,81 @@ function styledText(text: string, style: TextStyle): RichTextInline {
   return compact ? { type: "text", text, style: compact } : { type: "text", text };
 }
 
+/**
+ * Turn Slack-style `:shortcode:` tokens in prose into native rich_text emoji
+ * elements so Slack renders standard and custom workspace emoji instead of
+ * literal colons. Slack rejects `style` on emoji elements, so only surrounding
+ * text runs carry formatting.
+ */
+function textWithEmoji(text: string, style: TextStyle): RichTextInline[] {
+  if (style.code || !text.includes(":")) return [styledText(text, style)];
+  const out: RichTextInline[] = [];
+  let plainStart = 0;
+  let cursor = 0;
+  let lastMatchEnd = -1;
+
+  while (cursor < text.length) {
+    const open = text.indexOf(":", cursor);
+    if (open === -1) break;
+    const okBefore = open === 0 || open === lastMatchEnd || !WORD_BEFORE.test(text[open - 1]!);
+    if (!okBefore) {
+      cursor = open + 1;
+      continue;
+    }
+    const close = text.indexOf(":", open + 1);
+    if (close === -1) break;
+    const name = text.slice(open + 1, close);
+    if (!isEmojiShortcode(name)) {
+      cursor = open + 1;
+      continue;
+    }
+    let end = close + 1;
+    let skinTone: 2 | 3 | 4 | 5 | 6 | undefined;
+    const tone = SKIN_TONE.exec(text.slice(end));
+    if (tone) {
+      skinTone = Number.parseInt(tone[1]!, 10) as 2 | 3 | 4 | 5 | 6;
+      end += tone[0].length;
+    }
+    const next = text[end];
+    const okAfter = next === undefined || (!WORD_AFTER.test(next) && (next !== ":" || startsValidShortcode(text, end)));
+    if (!okAfter) {
+      cursor = open + 1;
+      continue;
+    }
+    if (open > plainStart) out.push(styledText(text.slice(plainStart, open), style));
+    out.push(skinTone ? { type: "emoji", name, skin_tone: skinTone } : { type: "emoji", name });
+    plainStart = end;
+    cursor = end;
+    lastMatchEnd = end;
+  }
+
+  if (plainStart < text.length) out.push(styledText(text.slice(plainStart), style));
+  return out;
+}
+
+function isEmojiShortcode(name: string): boolean {
+  return SHORTCODE_NAME.test(name) && !/^skin-tone-[2-6]$/u.test(name);
+}
+
+function startsValidShortcode(text: string, start: number): boolean {
+  let pos = start;
+  while (pos < text.length && text[pos] === ":") {
+    const close = text.indexOf(":", pos + 1);
+    if (close === -1) return false;
+    const name = text.slice(pos + 1, close);
+    if (!isEmojiShortcode(name)) return false;
+    let end = close + 1;
+    const tone = SKIN_TONE.exec(text.slice(end));
+    if (tone) end += tone[0].length;
+    const next = text[end];
+    if (next === undefined) return true;
+    if (WORD_AFTER.test(next)) return false;
+    if (next !== ":") return true;
+    pos = end;
+  }
+  return false;
+}
+
 function compactStyle(style: TextStyle): TextStyle | undefined {
   const out: TextStyle = {};
   if (style.bold) out.bold = true;
@@ -392,7 +476,7 @@ function inlinePlainText(element: RichTextInline): string {
     case "link":
       return element.text ?? element.url;
     case "emoji":
-      return `:${element.name}:`;
+      return element.skin_tone ? `:${element.name}::skin-tone-${element.skin_tone}:` : `:${element.name}:`;
     case "user":
       return `<@${element.user_id}>`;
     case "channel":
@@ -531,7 +615,7 @@ function splitLines(text: string, maxChars: number): string[] {
   return chunks;
 }
 
-/** Split text at whitespace near the budget, never inside a surrogate pair. */
+/** Split text at whitespace near the budget, never splitting a grapheme cluster. */
 export function splitText(text: string, maxChars: number): string[] {
   const chunks: string[] = [];
   let rest = text;
@@ -540,13 +624,27 @@ export function splitText(text: string, maxChars: number): string[] {
     const space = rest.lastIndexOf(" ", maxChars);
     const newline = rest.lastIndexOf("\n", maxChars);
     const boundary = Math.max(space, newline);
-    if (boundary >= maxChars * 0.6) end = boundary + 1;
-    else if (/[\uD800-\uDBFF]/u.test(rest[end - 1] ?? "")) end -= 1;
+    if (boundary >= maxChars * 0.6) {
+      end = boundary + 1;
+    } else {
+      end = graphemeBoundary(rest, maxChars);
+    }
     chunks.push(rest.slice(0, end));
     rest = rest.slice(end);
   }
   if (rest) chunks.push(rest);
   return chunks;
+}
+
+/** Largest grapheme-aligned prefix length ≤ `limit`, advancing by at least one grapheme. */
+function graphemeBoundary(text: string, limit: number): number {
+  let end = 0;
+  for (const { segment, index } of GRAPHEMES.segment(text)) {
+    const next = index + segment.length;
+    if (next > limit) return end > 0 ? end : next;
+    end = next;
+  }
+  return end;
 }
 
 function pack(units: readonly Unit[], maxChars: number): SlackMessage[] {
@@ -604,5 +702,11 @@ const NOTIFICATION_MAX = 2_000;
 
 function notificationText(text: string): string {
   const trimmed = text.trim() || " ";
-  return trimmed.length <= NOTIFICATION_MAX ? trimmed : `${trimmed.slice(0, NOTIFICATION_MAX - 1)}…`;
+  if (trimmed.length <= NOTIFICATION_MAX) return trimmed;
+  let end = 0;
+  for (const { segment, index } of GRAPHEMES.segment(trimmed)) {
+    if (index + segment.length > NOTIFICATION_MAX - 1) break;
+    end = index + segment.length;
+  }
+  return `${trimmed.slice(0, end)}…`;
 }

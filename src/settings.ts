@@ -53,6 +53,12 @@ export function defineSettings(bb: BbPluginApi) {
       description: "Mirror every new visible top-level thread, not only the ones you turn on.",
       default: false,
     },
+    topLevelOnly: {
+      type: "boolean",
+      label: "Only the thread's own conversation",
+      description: "Skip prompts from other threads, plugins and system notices; agent replies still mirror.",
+      default: true,
+    },
     defaultProjectId: {
       type: "project",
       label: "Project for threads started from Slack",
@@ -77,6 +83,7 @@ export interface Preferences {
   replies: ReplyMode;
   showActivity: boolean;
   mirrorNewThreads: boolean;
+  topLevelOnly: boolean;
   defaultProjectId: string | undefined;
   appUrl: string | undefined;
 }
@@ -88,6 +95,7 @@ export function preferencesFrom(values: SettingsValues, fallbackAppUrl: string |
     replies: (REPLY_MODES as readonly string[]).includes(values.replies) ? (values.replies as ReplyMode) : "final",
     showActivity: values.showActivity,
     mirrorNewThreads: values.mirrorNewThreads,
+    topLevelOnly: values.topLevelOnly,
     defaultProjectId: projectId,
     appUrl: values.appUrl.trim() || fallbackAppUrl || undefined,
   };

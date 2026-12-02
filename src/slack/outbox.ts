@@ -38,6 +38,7 @@ export class Outbox {
   readonly #log: Log;
   readonly #permalinks = new Map<string, string>();
   readonly #permalinkErrors = new Set<string>();
+  readonly #reactionErrors = new Set<string>();
   readonly #status = new Map<string, { text: string; at: number }>();
   #statusSupported = true;
 
@@ -89,11 +90,29 @@ export class Outbox {
   }
 
   async react(channel: string, ts: string, name: string): Promise<void> {
-    await this.slack.call("reactions.add", { channel, timestamp: ts, name }).catch(() => undefined);
+    try {
+      await this.slack.call("reactions.add", { channel, timestamp: ts, name });
+    } catch (error) {
+      if (error instanceof SlackApiError && error.code === "already_reacted") return;
+      this.#logReactionError("add", name, error);
+    }
   }
 
   async unreact(channel: string, ts: string, name: string): Promise<void> {
-    await this.slack.call("reactions.remove", { channel, timestamp: ts, name }).catch(() => undefined);
+    try {
+      await this.slack.call("reactions.remove", { channel, timestamp: ts, name });
+    } catch (error) {
+      if (error instanceof SlackApiError && error.code === "no_reaction") return;
+      this.#logReactionError("remove", name, error);
+    }
+  }
+
+  #logReactionError(action: "add" | "remove", name: string, error: unknown): void {
+    const reason = error instanceof SlackApiError ? error.code : String(error);
+    const key = `${action}:${name}:${reason}`;
+    if (this.#reactionErrors.has(key)) return;
+    this.#reactionErrors.add(key);
+    this.#log.warn(`could not ${action} reaction :${name}: (${reason})`);
   }
 
   async ephemeral(channel: string, user: string, text: string, threadTs?: string): Promise<void> {

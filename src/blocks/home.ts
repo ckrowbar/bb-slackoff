@@ -1,7 +1,7 @@
 // App Home and the start/mirror modals.
 import { escapeMrkdwn, truncate } from "../format/mrkdwn.ts";
 import type { HomeView, KnownBlock, ModalView } from "../slack/types.ts";
-import { ACTION, NO_SECTION, VIEW, button, context, option, plain, section, select, statusText, type CardStatus } from "./common.ts";
+import { ACTION, NO_SECTION, VIEW, button, context, isLive, option, plain, section, select, statusText, type CardStatus } from "./common.ts";
 
 export const NEW_THREAD_FIELDS = {
   projectBlock: "project",
@@ -14,15 +14,32 @@ export const NEW_THREAD_FIELDS = {
 
 export const MIRROR_FIELDS = { block: "thread", input: "thread_input" } as const;
 
+export const HOME_MAX_BLOCKS = 100;
+export const HOME_MAX_ROWS_PER_SECTION = 10;
+
 export interface HomeThread {
+  threadId: string;
   title: string;
   projectName: string;
   status: CardStatus;
   activity?: string | undefined;
+  mirrored: boolean;
   permalink?: string | undefined;
 }
 
-export function buildHomeView(input: { threads: readonly HomeThread[]; notice?: string | undefined }): HomeView {
+export interface HomeSection {
+  id: string;
+  name: string;
+  collapsed?: boolean | undefined;
+  threads: readonly HomeThread[];
+}
+
+export function buildHomeView(input: { sections: readonly HomeSection[]; notice?: string | undefined; maxRowsPerSection?: number }): HomeView {
+  const sections = input.sections.filter((group) => group.threads.length > 0);
+  const allThreads = sections.flatMap((group) => group.threads);
+  const liveCount = allThreads.filter((thread) => isLive(thread.status)).length;
+  const mirroredCount = allThreads.filter((thread) => thread.mirrored).length;
+
   const blocks: KnownBlock[] = [
     { type: "header", text: plain("Slackoff", 150) },
     section("Send me a message to start a BB thread. Reply in a thread to talk to its agent."),
@@ -32,19 +49,95 @@ export function buildHomeView(input: { threads: readonly HomeThread[]; notice?: 
     },
   ];
   if (input.notice) blocks.push(context(escapeMrkdwn(input.notice)));
-  blocks.push({ type: "divider" });
-  const live = input.threads.filter((thread) => thread.status === "working" || thread.status === "waiting" || thread.status === "starting");
-  blocks.push(section(`*Mirrored threads* (${input.threads.length})${live.length > 0 ? ` · ${live.length} active` : ""}`));
-  if (input.threads.length === 0) blocks.push(context("No threads are mirrored yet."));
-  for (const thread of input.threads.slice(0, 40)) {
-    const title = escapeMrkdwn(truncate(thread.title, 150));
-    const link = thread.permalink ? `*<${thread.permalink}|${title}>*` : `*${title}*`;
-    const text = `${link}\n${escapeMrkdwn(truncate(statusText(thread.status, thread.activity), 200))} · ${escapeMrkdwn(thread.projectName)}`;
-    // A button is an easier target than a link on a phone.
-    const open = thread.permalink ? { type: "button" as const, action_id: `${ACTION.link}:${blocks.length}`, text: plain("Open"), url: thread.permalink } : undefined;
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: truncate(text, 3_000) }, ...(open ? { accessory: open } : {}) });
+  if (allThreads.length > 0) {
+    const parts = [`${allThreads.length} thread${allThreads.length === 1 ? "" : "s"}`];
+    if (liveCount > 0) parts.push(`🔵 ${liveCount} running`);
+    if (mirroredCount > 0) parts.push(`${mirroredCount} mirrored`);
+    blocks.push(context(parts.join(" · ")));
   }
-  return { type: "home", blocks: blocks.slice(0, 100) };
+  blocks.push({ type: "divider" });
+
+  if (sections.length === 0) {
+    blocks.push(context("No active threads in BB yet."));
+    return { type: "home", blocks };
+  }
+
+  // Fit every section fairly within Slack's 100-block limit by shrinking the per-section cap if needed.
+  const budget = HOME_MAX_BLOCKS - blocks.length;
+  let rowCap = Math.max(1, input.maxRowsPerSection ?? HOME_MAX_ROWS_PER_SECTION);
+  while (rowCap > 1 && totalSectionBlocks(sections, rowCap) > budget) rowCap -= 1;
+
+  let rowIndex = 0;
+  for (let index = 0; index < sections.length; index += 1) {
+    const group = sections[index]!;
+    const remainingSections = sections.length - index;
+    const reserve = remainingSections > 1 ? 1 : 0;
+    const space = HOME_MAX_BLOCKS - blocks.length - reserve;
+    const groupLive = group.threads.filter((thread) => isLive(thread.status)).length;
+    const headingName = escapeMrkdwn(truncate(group.name, 120));
+
+    if (group.collapsed) {
+      if (space < 1) {
+        blocks.push(context(`_+${remainingSections} more section${remainingSections === 1 ? "" : "s"} in BB_`));
+        break;
+      }
+      const liveTag = groupLive > 0 ? ` · 🔵 ${groupLive} running` : "";
+      blocks.push(context(`▸ *${headingName}* (${group.threads.length}${liveTag}) · collapsed in BB`));
+      continue;
+    }
+
+    if (space < 2) {
+      blocks.push(context(`_+${remainingSections} more section${remainingSections === 1 ? "" : "s"} in BB_`));
+      break;
+    }
+
+    const liveTag = groupLive > 0 ? ` · 🔵 ${groupLive} running` : "";
+    blocks.push(section(`*${headingName}* (${group.threads.length})${liveTag}`));
+
+    const allFit = group.threads.length <= rowCap && 1 + group.threads.length <= space;
+    const shown = allFit ? group.threads.length : Math.max(0, Math.min(rowCap, space - 2, group.threads.length - 1));
+    for (let offset = 0; offset < shown; offset += 1) {
+      blocks.push(homeThreadRow(group.threads[offset]!, rowIndex));
+      rowIndex += 1;
+    }
+    const hidden = group.threads.length - shown;
+    if (hidden > 0) blocks.push(context(`_+${hidden} more_`));
+  }
+
+  return { type: "home", blocks };
+}
+
+function totalSectionBlocks(sections: readonly HomeSection[], rowCap: number): number {
+  let total = 0;
+  for (const group of sections) {
+    if (group.collapsed) {
+      total += 1;
+    } else {
+      const shown = Math.min(group.threads.length, rowCap);
+      total += 1 + shown + (group.threads.length > shown ? 1 : 0);
+    }
+  }
+  return total;
+}
+
+function homeThreadRow(thread: HomeThread, index: number): KnownBlock {
+  const safeTitle = escapeMrkdwn(truncate(thread.title, 150));
+  const linkTitle = safeTitle.replaceAll("|", "¦");
+  const title = thread.mirrored && thread.permalink ? `*<${thread.permalink}|${linkTitle}>*` : `*${safeTitle}*`;
+  const status = escapeMrkdwn(truncate(statusText(thread.status, thread.activity), 200));
+  const statusLine = isLive(thread.status) ? `*${status}*` : status;
+  const detail = thread.projectName ? `${statusLine} · ${escapeMrkdwn(thread.projectName)}` : statusLine;
+  // A button is an easier target than a link on a phone.
+  const accessory = thread.mirrored
+    ? thread.permalink
+      ? { type: "button" as const, action_id: `${ACTION.link}:${index}`, text: plain("Open"), url: thread.permalink }
+      : undefined
+    : button(`${ACTION.mirror}:${index}`, "Mirror", thread.threadId);
+  return {
+    type: "section",
+    text: { type: "mrkdwn", text: truncate(`${title}\n${detail}`, 3_000) },
+    ...(accessory ? { accessory } : {}),
+  };
 }
 
 /** Shown at once while the real form loads, so Slack's 3-second window to open a form is never missed. */

@@ -121,6 +121,9 @@ export function SidebarPanel({ dismiss }: { dismiss: () => void }) {
           <Row label="Mirror new threads" hint="Every new top-level thread">
             <Switch label="Mirror new threads automatically" checked={preferences.mirrorNewThreads} disabled={busy !== null} onCheckedChange={(mirrorNewThreads) => void update({ mirrorNewThreads })} />
           </Row>
+          <Row label="Only the thread's own conversation" hint="Skip sub-thread and plugin prompts">
+            <Switch label="Only the thread's own conversation" checked={preferences.topLevelOnly} disabled={busy !== null} onCheckedChange={(topLevelOnly) => void update({ topLevelOnly })} />
+          </Row>
           <Row label="Live progress" hint="Steps and plan on the status card">
             <Switch label="Show live progress" checked={preferences.showActivity} disabled={busy !== null} onCheckedChange={(showActivity) => void update({ showActivity })} />
           </Row>

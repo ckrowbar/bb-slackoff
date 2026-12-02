@@ -9,15 +9,15 @@ Slackoff is a [BB](https://getbb.app) plugin that lets you follow and steer agen
 - **Native formatting.** Agent Markdown becomes Slack rich text: headings, bold, italics, strikethrough, inline code, links, nested and numbered lists, task lists, quotes, code blocks, tables and dividers. Long replies split at block boundaries. If Slack rejects a rich message, it is resent in plain Slack formatting and keeps its buttons.
 - **Questions and approvals.** A question with up to five options shows one button per option. Others open a form. You can also reply with an option number or your own words. Approvals show the command verbatim with Allow, Allow for session and Deny. Anything too long to show in full must be approved in BB.
 - **Replying.** Reply in the thread to message the agent. While it works, your reply steers the turn or queues behind it. Slack formatting, including code blocks, lists and links, is converted back to Markdown. Images and files are attached. Voice memos are transcribed with BB's voice service, and Slackoff shows you what it heard.
-- **Reactions show progress.** 👀 means the agent has your message, ⏳ means it is queued, and ✅, ⚠️ or ⏹ show how the turn ended.
+- **Reactions show progress.** 👀 means the agent has your message, ⏳ means it is queued, and ✅, ⚠️ or ⏹️ show how the turn ended.
 - **Status line.** While the agent works, Slackoff shows "Slackoff is running …" under the thread where Slack supports it.
-- **New threads.** Send the app a direct message with the task. Slackoff starts a BB thread in the default project, or the last one you used. Otherwise it replies with one-tap buttons for your most recent projects. The **Home** tab lists mirrored threads and has New thread and Mirror a thread.
+- **New threads and App Home.** Send the app a direct message with the task. Slackoff starts a BB thread in the default project, or the last one you used. Otherwise it replies with one-tap buttons for your most recent projects. The **Home** tab mirrors your BB sidebar (Pinned, sidebar sections and Threads in the same order), shows running status at a glance, offers Open on mirrored threads and Mirror on unmirrored ones, and has New thread and Mirror a thread.
 - **Sidebar sections.** Choose which BB sidebar section a new thread goes in from the Section menu on the project picker or in the New thread form; the last one you used is the default. The status card's Section menu moves a thread at any time.
 - **Text commands.** Reply `!help` to list them: `!stop`, `!model <id>`, `!effort <level>`, `!compact`, `!status` and `!close`.
 
 ## In BB
 
-- **Sidebar footer → Slackoff** (under ⋯ when the footer is full; pin it with Customize footer). Turn Slackoff on or off, see the connection, jump to or stop any mirrored thread, and set the options: mirror new threads automatically, live progress, and notify for final replies or every message.
+- **Sidebar footer → Slackoff** (under ⋯ when the footer is full; pin it with Customize footer). Turn Slackoff on or off, see the connection, jump to or stop any mirrored thread, and set the options: mirror new threads automatically, only the thread's own conversation, live progress, and notify for final replies or every message.
 - **Thread header.** The message icon mirrors the thread; the arrow opens it in Slack.
 - **Settings → Slackoff.** Tokens, options and a step-by-step setup guide.
 - **Agent guidance.** Agents in mirrored threads are told the user is reading on a phone, so they lead with the outcome and keep final messages short.
@@ -56,6 +56,7 @@ bb plugin install . --yes
 | Notify for (`replies`) | `final` | `final`: one message per turn. `every`: each agent message. |
 | Live progress (`showActivity`) | on | Steps and plan on the status card. |
 | Mirror new threads (`mirrorNewThreads`) | off | Mirror every new visible top-level thread. |
+| Only the thread's own conversation (`topLevelOnly`) | on | Skip prompts sent by other threads, plugins and system notices; agent replies still mirror. |
 | Project for threads started from Slack | | Otherwise the last project you used. |
 | BB web address (`appUrl`) | | Adds Open in BB links. Without it, Show in BB focuses the thread in your open BB window. |
 

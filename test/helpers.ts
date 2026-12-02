@@ -99,6 +99,7 @@ export interface SetupOptions {
   output?: string | null;
   kv?: MemoryKv;
   slack?: FakeSlack;
+  homeIntervalMs?: number;
 }
 
 export function setup(options: SetupOptions = {}) {
@@ -170,6 +171,7 @@ export function setup(options: SetupOptions = {}) {
     replies: "final",
     showActivity: true,
     mirrorNewThreads: false,
+    topLevelOnly: true,
     defaultProjectId: undefined,
     appUrl: undefined,
     ...options.preferences,
@@ -185,6 +187,7 @@ export function setup(options: SetupOptions = {}) {
       preferences: () => preferences,
       log,
       cardIntervalMs: 0,
+      ...(options.homeIntervalMs !== undefined ? { homeIntervalMs: options.homeIntervalMs } : {}),
     });
   const bridge = makeBridge();
   let current = bridge;

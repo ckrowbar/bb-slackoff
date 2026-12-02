@@ -10,6 +10,27 @@ export type PromptInput = Parameters<Sdk["threads"]["send"]>[0]["input"][number]
 export type ReasoningLevel = NonNullable<Parameters<Sdk["threads"]["update"]>[0]["reasoningLevel"]>;
 export type InteractionResolution = Parameters<Sdk["threads"]["interactions"]["resolve"]>[0]["resolution"];
 
+/** Thread fields shared by `projects.sidebarBootstrap` and `threads.list`. */
+export interface SidebarThreadDto {
+  id: string;
+  projectId: string;
+  title: string | null;
+  titleFallback: string | null;
+  status: ThreadResponse["status"];
+  visibility?: ThreadResponse["visibility"];
+  archivedAt: number | null;
+  deletedAt: number | null;
+  parentThreadId: string | null;
+  sectionId: string | null;
+  pinnedAt: number | null;
+  pinSortKey?: string | null;
+  environmentHostId?: string | null;
+  hasPendingInteraction?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  latestAttentionAt?: number;
+}
+
 export interface ModelCatalogEntry {
   id: string;
   model: string;

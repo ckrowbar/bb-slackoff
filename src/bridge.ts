@@ -7,9 +7,9 @@
 // All work for one thread runs in order on a per-thread queue.
 import { z } from "zod";
 
-import { errorText, isNotFound, threadLink, threadTitle, type InteractionResolution, type PromptInput, type ReasoningLevel, type Sdk, type ThreadResponse } from "./bb.ts";
-import { ACTION, MORE, NO_SECTION, VIEW, notification, type CardStatus } from "./blocks/common.ts";
-import { MIRROR_FIELDS, NEW_THREAD_FIELDS, buildHomeView, buildLoadingModal, buildMirrorModal, buildNewThreadModal, buildProjectChooser } from "./blocks/home.ts";
+import { errorText, isNotFound, threadLink, threadTitle, type InteractionResolution, type PromptInput, type ReasoningLevel, type Sdk, type SidebarThreadDto, type ThreadResponse } from "./bb.ts";
+import { ACTION, MORE, NO_SECTION, VIEW, isLive, notification, type CardStatus } from "./blocks/common.ts";
+import { MIRROR_FIELDS, NEW_THREAD_FIELDS, buildHomeView, buildLoadingModal, buildMirrorModal, buildNewThreadModal, buildProjectChooser, type HomeThread } from "./blocks/home.ts";
 import { buildAnswerModal, type ApprovalDecision } from "./blocks/interaction-cards.ts";
 import { buildThreadCard, type LastTurn, type ThreadCardState } from "./blocks/thread-card.ts";
 import { Catalog } from "./catalog.ts";
@@ -29,6 +29,7 @@ import {
   type Resolution,
 } from "./interactions.ts";
 import type { Preferences } from "./settings.ts";
+import { organizeSidebar, type SidebarThread } from "./sidebar.ts";
 import type { Log, Outbox } from "./slack/outbox.ts";
 import type { SocketEnvelope } from "./slack/socket-mode.ts";
 import { SlackApiError } from "./slack/api.ts";
@@ -48,6 +49,8 @@ export interface BridgeOptions {
   now?: () => number;
   /** Minimum gap between live status card updates for one thread. */
   cardIntervalMs?: number;
+  /** Debounce window before republishing App Home after a state change. */
+  homeIntervalMs?: number;
 }
 
 type Phase = "idle" | "starting" | "working" | "stopping" | "done" | "stopped" | "error" | "archived";
@@ -255,7 +258,7 @@ export class Bridge {
     const runtime = this.#runtime(threadId);
     runtime.phase = phaseFromThread(thread);
     runtime.hydrated = true;
-    runtime.tracker = new TurnTracker(prefs.replies);
+    runtime.tracker = new TurnTracker(prefs.replies, prefs.topLevelOnly);
     const lastSeq = options.fromStart ? 0 : await this.#latestSeq(threadId);
     this.#mirrored.add(threadId);
 
@@ -363,14 +366,17 @@ export class Bridge {
   }
 
   onThreadCreated(thread: ThreadResponse): void {
+    const visibleTopLevel = thread.visibility === "visible" && !thread.parentThreadId;
+    if (visibleTopLevel) this.#scheduleHome();
     const prefs = this.#prefs;
     if (!prefs.mirrorNewThreads || !prefs.userId) return;
-    if (thread.visibility !== "visible" || thread.parentThreadId || thread.originKind === "fork") return;
+    if (!visibleTopLevel || thread.originKind === "fork") return;
     if (thread.originPluginId === this.#o.pluginId) return;
     this.#track(this.enable(thread.id, { fromStart: true }).catch((error) => this.#o.log.warn(`auto-mirror failed for ${thread.id}: ${errorText(error)}`)));
   }
 
   onThreadStatus(thread: ThreadResponse, event: "active" | "idle" | "failed" | "archived" | "unarchived" | "deleted", error?: string | null): void {
+    if (event === "deleted" || (thread.visibility === "visible" && !thread.parentThreadId)) this.#scheduleHome();
     if (event !== "deleted" && !this.#mirrored.has(thread.id)) return;
     void this.#serial(thread.id, async () => {
       const binding = await this.#o.store.get(thread.id);
@@ -411,7 +417,10 @@ export class Bridge {
   }
 
   onInteraction(thread: ThreadResponse, interaction: PendingInteraction): void {
-    if (!this.#mirrored.has(thread.id)) return;
+    if (!this.#mirrored.has(thread.id)) {
+      if (thread.visibility === "visible" && !thread.parentThreadId) this.#scheduleHome();
+      return;
+    }
     void this.#serial(thread.id, async () => {
       const binding = await this.#o.store.get(thread.id);
       if (!binding?.mirrored || binding.cards[interaction.id]) return;
@@ -459,7 +468,10 @@ export class Bridge {
     if (!binding?.mirrored) return;
     const runtime = this.#runtime(threadId);
     if (!runtime.hydrated) await this.#hydrate(binding, runtime);
-    else runtime.tracker.mode = this.#prefs.replies;
+    else {
+      runtime.tracker.mode = this.#prefs.replies;
+      runtime.tracker.topLevelOnly = this.#prefs.topLevelOnly;
+    }
 
     for (let page = 0; page < MAX_PAGES_PER_SYNC; page += 1) {
       const rows = await this.#rows(threadId, binding.lastSeq);
@@ -488,7 +500,7 @@ export class Bridge {
   async #hydrate(binding: Binding, runtime: Runtime): Promise<void> {
     runtime.hydrated = true;
     const mode = this.#prefs.replies;
-    runtime.tracker = new TurnTracker(binding.turn?.mode ?? mode);
+    runtime.tracker = new TurnTracker(binding.turn?.mode ?? mode, this.#prefs.topLevelOnly);
     if (binding.turn) {
       let cursor = Math.max(0, binding.turn.startSeq - 1);
       replay: for (let page = 0; page < MAX_HYDRATE_PAGES && cursor < binding.lastSeq; page += 1) {
@@ -502,6 +514,7 @@ export class Bridge {
       }
     }
     runtime.tracker.mode = mode;
+    runtime.tracker.topLevelOnly = this.#prefs.topLevelOnly;
   }
 
   async #rows(threadId: string, afterSeq: number): Promise<Row[]> {
@@ -596,7 +609,7 @@ export class Bridge {
   async #updateStatusLine(binding: Binding, runtime: Runtime): Promise<void> {
     const live = runtime.phase === "working" && !runtime.waiting && !this.#paused;
     const activity = runtime.tracker.turn?.activity ?? "Working";
-    const text = live ? `is ${activity.charAt(0).toLowerCase()}${activity.slice(1)}…` : "";
+    const text = live ? `is ${activity.replace(/^[A-Z]/u, (letter) => letter.toLowerCase())}…` : "";
     await this.#o.outbox.status(binding.channelId, binding.rootTs, truncate(text, 100), this.#now);
   }
 
@@ -975,8 +988,12 @@ export class Bridge {
         await this.#o.sdk.threads.update({ threadId: cardThread, sectionId });
         await this.#o.store.setLastSectionId(sectionId);
         this.#scheduleCard(cardThread, true);
+        this.#scheduleHome();
         return;
       }
+      case ACTION.mirror:
+        await this.#mirrorFromHome(value);
+        return;
       case ACTION.newThread: {
         const origin = value.includes("|") ? value : undefined;
         const pending = origin ? this.#pendingPrompts.get(origin.split("|")[1] ?? "") : undefined;
@@ -1175,7 +1192,7 @@ export class Bridge {
     return title;
   }
 
-  #statusOf(threadId: string, thread: ThreadResponse | undefined): { status: CardStatus; activity: string | undefined } {
+  #statusOf(threadId: string, thread: Pick<ThreadResponse, "archivedAt" | "status"> | undefined): { status: CardStatus; activity: string | undefined } {
     const runtime = this.#runtimes.get(threadId);
     if (this.#paused) return { status: "paused", activity: undefined };
     if (thread?.archivedAt) return { status: "archived", activity: undefined };
@@ -1231,7 +1248,7 @@ export class Bridge {
     };
   }
 
-  #scheduleHome(delay = 2_000): void {
+  #scheduleHome(delay = this.#o.homeIntervalMs ?? 2_000): void {
     if (this.#disposed) return;
     clearTimeout(this.#homeTimer);
     this.#homeTimer = setTimeout(() => {
@@ -1241,17 +1258,80 @@ export class Bridge {
     this.#homeTimer.unref?.();
   }
 
+  async #mirrorFromHome(threadId: string): Promise<void> {
+    if (!threadId) return;
+    try {
+      await this.enable(threadId);
+      this.#homeNotice = undefined;
+      this.#scheduleHome(0);
+    } catch (error) {
+      this.#notice(`Could not mirror the thread: ${errorText(error)}`);
+    }
+  }
+
   async #publishHome(): Promise<void> {
     const userId = this.#prefs.userId;
     if (!userId) return;
-    const threads = (await this.summaries()).map(({ title, projectName, status, activity, permalink }) => ({
-      title,
-      projectName,
-      status,
-      activity,
-      ...(permalink ? { permalink } : {}),
-    }));
-    await this.#o.outbox.publishHome(userId, buildHomeView({ threads, notice: this.#homeNotice }));
+    const [snapshot, bindings] = await Promise.all([this.#catalog.sidebar(), this.#o.store.list()]);
+    const mirroredById = new Map<string, Binding>();
+    for (const binding of bindings) if (binding.mirrored) mirroredById.set(binding.threadId, binding);
+    const projectById = new Map(snapshot.projects.map((project) => [project.id, project]));
+
+    const items: (SidebarThread & HomeThread)[] = await Promise.all(
+      snapshot.threads.map(async (thread) => {
+        const binding = mirroredById.get(thread.id);
+        const project = projectById.get(thread.projectId) ?? (await this.#catalog.project(thread.projectId));
+        const { status, activity } = binding ? this.#statusOf(thread.id, thread) : this.#unmirroredStatus(thread);
+        const permalink = binding ? await this.#o.outbox.threadPermalink(binding.channelId, binding.rootTs) : undefined;
+        const title = threadTitle(thread);
+        return {
+          id: thread.id,
+          threadId: thread.id,
+          title,
+          projectId: thread.projectId,
+          projectName: project.name,
+          projectKind: project.kind,
+          sectionId: thread.sectionId ?? null,
+          hostId: thread.environmentHostId ?? null,
+          pinnedAt: thread.pinnedAt ?? null,
+          pinSortKey: thread.pinSortKey ?? null,
+          active: isLive(status),
+          createdAt: thread.createdAt ?? thread.updatedAt ?? 0,
+          updatedAt: thread.updatedAt ?? 0,
+          latestAttentionAt: thread.latestAttentionAt ?? thread.updatedAt ?? 0,
+          status,
+          activity,
+          mirrored: binding !== undefined,
+          ...(permalink ? { permalink } : {}),
+        };
+      }),
+    );
+
+    const sections = organizeSidebar({
+      threads: items,
+      sections: snapshot.sections,
+      projects: snapshot.projects,
+      hosts: snapshot.hosts,
+      preferences: snapshot.preferences,
+    });
+    await this.#o.outbox.publishHome(userId, buildHomeView({ sections, notice: this.#homeNotice }));
+  }
+
+  #unmirroredStatus(thread: SidebarThreadDto): { status: CardStatus; activity: string | undefined } {
+    if (thread.archivedAt) return { status: "archived", activity: undefined };
+    if (thread.hasPendingInteraction) return { status: "waiting", activity: "Needs input in BB" };
+    switch (phaseFromThread(thread)) {
+      case "starting":
+        return { status: "starting", activity: undefined };
+      case "working":
+        return { status: "working", activity: undefined };
+      case "stopping":
+        return { status: "stopping", activity: undefined };
+      case "error":
+        return { status: "error", activity: undefined };
+      default:
+        return { status: "idle", activity: undefined };
+    }
   }
 
   #notice(message: string): void {
@@ -1299,7 +1379,7 @@ export class Bridge {
     let runtime = this.#runtimes.get(threadId);
     if (!runtime) {
       runtime = {
-        tracker: new TurnTracker(this.#prefs.replies),
+        tracker: new TurnTracker(this.#prefs.replies, this.#prefs.topLevelOnly),
         hydrated: false,
         phase: "idle",
         waiting: undefined,
@@ -1370,7 +1450,7 @@ export class Bridge {
   }
 }
 
-function phaseFromThread(thread: ThreadResponse): Phase {
+function phaseFromThread(thread: Pick<ThreadResponse, "archivedAt" | "status">): Phase {
   if (thread.archivedAt !== null) return "archived";
   switch (thread.status) {
     case "active":
